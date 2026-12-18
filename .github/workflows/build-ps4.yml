@@ -1,0 +1,66 @@
+name: Build PS4 PKG
+
+on:
+  push:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+
+    env:
+      # Pinned + tested llama.cpp revision; keep in sync with scripts/build_llama_ps4.sh
+      LLAMA_COMMIT: add4be32f486fccc6fa992d6bb8ea4c70cb37340
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install build tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential cmake python3 git curl clang lld
+
+      - name: Cache llama.cpp + its PS4 build
+        uses: actions/cache@v4
+        with:
+          path: third_party/llama.cpp
+          key: llama-ps4-v2-${{ runner.os }}-${{ env.LLAMA_COMMIT }}
+
+      - name: Install runtime libs for PkgTool.Core (.NET Core 3.0)
+        run: |
+          # ubuntu-latest (24.04) no longer ships OpenSSL 1.1 / ICU 66, which
+          # the self-contained .NET Core 3.0 PkgTool.Core needs. Extract the
+          # focal compatibility libraries locally instead of downgrading.
+          mkdir -p "$HOME/oo-deps"
+          curl -fL --retry 3 -o /tmp/libssl1.1.deb \
+            https://archive.ubuntu.com/ubuntu/pool/main/o/openssl/libssl1.1_1.1.1f-1ubuntu2.24_amd64.deb
+          curl -fL --retry 3 -o /tmp/libicu66.deb \
+            https://archive.ubuntu.com/ubuntu/pool/main/i/icu/libicu66_66.1-2ubuntu2.1_amd64.deb
+          dpkg-deb -x /tmp/libssl1.1.deb "$HOME/oo-deps"
+          dpkg-deb -x /tmp/libicu66.deb "$HOME/oo-deps"
+          DEPS="$HOME/oo-deps/usr/lib/x86_64-linux-gnu"
+          ls "$DEPS" | grep -E 'libssl|libcrypto|libicu' | head
+          echo "LD_LIBRARY_PATH=$DEPS" >> "$GITHUB_ENV"
+
+      - name: Download OpenOrbis toolchain
+        run: |
+          mkdir -p "$HOME/oo"
+          curl -fL --retry 3 -o /tmp/oo.tar.gz \
+            https://github.com/OpenOrbis/OpenOrbis-PS4-Toolchain/releases/download/v0.5.4/toolchain-llvm-18.tar.gz
+          tar -xzf /tmp/oo.tar.gz -C "$HOME/oo"
+          TC="$(dirname "$(find "$HOME/oo" -name link.x | head -n1)")"
+          echo "Toolchain root: $TC"
+          ls "$TC/bin" || true
+          echo "OO_PS4_TOOLCHAIN=$TC" >> "$GITHUB_ENV"
+
+      - name: Build PS4LLM.pkg
+        run: bash scripts/build_ps4.sh
+
+      - name: Upload PKG artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: PS4LLM-pkg
+          path: build-ps4/dist/PS4LLM.pkg
+          if-no-files-found: error
