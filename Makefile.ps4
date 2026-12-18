@@ -1,0 +1,202 @@
+# ===========================================================================
+#  PS4 LLM Studio - PS4 build (OpenOrbis toolchain)  ->  PS4LLM.pkg
+#
+#    export OO_PS4_TOOLCHAIN=/path/to/OpenOrbis-PS4-Toolchain
+#    make -f Makefile.ps4                 # real build (llama.cpp inference)
+#    make -f Makefile.ps4 USE_LLAMA=0     # tiny build, demo replies (no llama.cpp)
+#
+#  Output:  build-ps4/dist/PS4LLM.pkg
+# ===========================================================================
+
+TITLE       := PS4 LLM Studio
+VERSION     := 1.00
+# PS4 validates TITLE_ID as 4 uppercase letters + 5 digits (e.g. CUSA12345,
+# BREW00083). Do NOT put digits in the 4-letter prefix: PS4 rejects the PKG
+# with error 0x80990055 (SCE_BGFT_ERROR_INVALID_CONTENTID) at install time.
+TITLE_ID    := BREW74201
+CONTENT_ID  := IV0000-BREW74201_00-PS4LLMSTUDIO0000
+
+TOOLCHAIN   := $(OO_PS4_TOOLCHAIN)
+ifeq ($(strip $(TOOLCHAIN)),)
+$(error OO_PS4_TOOLCHAIN is not set - export OO_PS4_TOOLCHAIN=/path/to/toolchain)
+endif
+
+BUILD       := build-ps4
+INTDIR      := $(BUILD)/obj
+DIST        := $(BUILD)/dist
+
+USE_LLAMA   ?= 1
+LLAMA_DIR   ?= third_party/llama.cpp
+LLAMA_BUILD ?= $(LLAMA_DIR)/build-ps4
+LLAMA_LIBDIR?= $(LLAMA_BUILD)/lib
+
+# ---------------------------------------------------------------- host tools
+UNAME_S := $(shell uname -s 2>/dev/null)
+ifeq ($(OS),Windows_NT)
+  HOSTDIR := windows
+  EXE     := .exe
+else ifeq ($(UNAME_S),Darwin)
+  HOSTDIR := macos
+  EXE     :=
+else
+  HOSTDIR := linux
+  EXE     :=
+endif
+
+TOOLBIN := $(TOOLCHAIN)/bin/$(HOSTDIR)
+
+# Prefer the compilers bundled with the toolchain, fall back to PATH.
+ifneq ($(wildcard $(TOOLBIN)/clang$(EXE)),)
+  CC := $(TOOLBIN)/clang$(EXE)
+  CXX:= $(TOOLBIN)/clang++$(EXE)
+  LD := $(TOOLBIN)/ld.lld$(EXE)
+else ifeq ($(UNAME_S),Darwin)
+  CC := /usr/local/opt/llvm/bin/clang
+  CXX:= /usr/local/opt/llvm/bin/clang++
+  LD := /usr/local/opt/llvm/bin/ld.lld
+else
+  # Use ":=" (not "?=") because GNU make predefines CC=cc, CXX=g++, LD=ld
+  # as built-in defaults; "?=" would leave those host compilers in place.
+  CC  := clang
+  CXX := clang++
+  LD  := ld.lld
+endif
+
+# ---------------------------------------------------------------- flags
+# PS4 "Jaguar" CPU = AMD btver2 (AVX, F16C, SSE4.2 - no AVX2/FMA/BMI2)
+PS4_OPT     ?= -O2 -g -march=btver2 -mtune=btver2 -fno-strict-aliasing
+
+COMMON_FLAGS := --target=x86_64-pc-freebsd12-elf -fPIC -funwind-tables -c $(PS4_OPT) \
+                -D__ORBIS__ -D__FreeBSD__=11 -D_GNU_SOURCE \
+                -isysroot $(TOOLCHAIN)
+
+# libc++ must be searched before the raw C headers so <cmath>/<cstdlib>
+# get the C++ overloads (float/double abs, fabs, ...).
+# Phase 2: PS4 GCN/GnmDriver runtime is compiled into the console build.
+CFLAGS   := $(COMMON_FLAGS) -DPS4LLM_HAVE_GPU -isystem $(TOOLCHAIN)/include \
+            -isystem "$(CURDIR)/cmake/compat" -Isrc
+CXXFLAGS := $(COMMON_FLAGS) -isystem $(TOOLCHAIN)/include/c++/v1 \
+            -isystem $(TOOLCHAIN)/include -isystem "$(CURDIR)/cmake/compat" \
+            -Isrc -std=c++17
+
+# Which KV-cache reset API does this llama.cpp have?
+KV_STYLE := $(shell if grep -q 'llama_memory_clear' $(LLAMA_DIR)/include/llama.h 2>/dev/null; then echo 1; \
+                   elif grep -q 'llama_kv_self_clear' $(LLAMA_DIR)/include/llama.h 2>/dev/null; then echo 2; \
+                   else echo 3; fi)
+
+ifeq ($(USE_LLAMA),1)
+  CFLAGS   += -DUSE_LLAMA -I$(LLAMA_DIR)/include -I$(LLAMA_DIR)/ggml/include
+  CXXFLAGS += -DUSE_LLAMA -DPS4LLM_KV_STYLE=$(KV_STYLE) \
+              -I$(LLAMA_DIR)/include -I$(LLAMA_DIR)/ggml/include
+  LLAMA_LIBS := -L$(LLAMA_LIBDIR) -lllama -lggml -lggml-base -lggml-cpu
+else
+  LLAMA_LIBS :=
+endif
+
+LIBS    := -lSceGnmDriver -lc -lkernel -lc++ -lm
+LDFLAGS := -m elf_x86_64 -pie --script $(TOOLCHAIN)/link.x --eh-frame-hdr \
+           -L$(TOOLCHAIN)/lib $(LLAMA_LIBS) $(LIBS) $(TOOLCHAIN)/lib/crt1.o
+
+# ---------------------------------------------------------------- sources
+SRC_C   := util json gguf httpd api main web_assets backend gpu_engine gpu_plan gpu_runtime \
+           gpu_pool gpu_kernels gpu_ops gpu_tensor gpu_infer
+OBJS    := $(addprefix $(INTDIR)/,$(addsuffix .o,$(SRC_C))) $(INTDIR)/engine.o
+
+# ---------------------------------------------------------------- packaging
+ICON        := pkg/sce_sys/icon0.png
+RIGHT_SRC   := $(wildcard $(TOOLCHAIN)/samples/hello_world/sce_sys/about/right.sprx)
+# Standard runtime modules shipped by every OpenOrbis sample PKG
+# (libc.prx / libSceFios2.prx). Optional: present in the release toolchain.
+MODULE_DIR  := $(TOOLCHAIN)/samples/hello_world/sce_module
+MODULE_SRCS := $(wildcard $(MODULE_DIR)/*.prx)
+PKG_MODULES := $(patsubst $(MODULE_DIR)/%,sce_module/%,$(MODULE_SRCS))
+
+PKG_FILES   := eboot.bin sce_sys/param.sfo sce_sys/icon0.png
+ifneq ($(strip $(RIGHT_SRC)),)
+PKG_FILES   += sce_sys/about/right.sprx
+endif
+PKG_FILES   += $(PKG_MODULES)
+
+PKGTOOL     := $(TOOLBIN)/PkgTool.Core$(EXE)
+
+# ---------------------------------------------------------------- targets
+.PHONY: all clean pkg llama
+
+all: pkg
+
+llama:
+	USE_LLAMA=$(USE_LLAMA) LLAMA_DIR=$(LLAMA_DIR) LLAMA_BUILD=$(LLAMA_BUILD) \
+		bash scripts/build_llama_ps4.sh
+
+pkg: $(DIST)/PS4LLM.pkg
+
+$(INTDIR) $(DIST)/sce_sys:
+	@mkdir -p $@
+
+$(DIST)/sce_sys/about: | $(DIST)/sce_sys
+	@mkdir -p $@
+
+$(DIST)/sce_module: | $(DIST)/sce_sys
+	@mkdir -p $@
+
+# web UI -> src/web_assets.c
+src/web_assets.c: scripts/gen_assets.py web/index.html web/app.js web/style.css
+	python3 scripts/gen_assets.py
+
+$(INTDIR)/web_assets.o: src/web_assets.c | $(INTDIR)
+
+$(INTDIR)/%.o: src/%.c | $(INTDIR)
+	$(CC) $(CFLAGS) -o $@ $<
+
+$(INTDIR)/%.o: src/%.cpp | $(INTDIR)
+	$(CXX) $(CXXFLAGS) -o $@ $<
+
+# ELF + eboot.bin
+$(DIST)/eboot.bin: $(OBJS) | $(DIST)/sce_sys
+	$(LD) $(OBJS) -o $(INTDIR)/ps4llm.elf $(LDFLAGS)
+	cd $(DIST) && $(TOOLBIN)/create-fself$(EXE) -in=../obj/ps4llm.elf -out=ps4llm.oelf \
+		--eboot "eboot.bin" --paid 0x3800000000000011
+
+# param.sfo
+$(DIST)/sce_sys/param.sfo: Makefile.ps4 | $(DIST)/sce_sys
+	cd $(DIST) && $(PKGTOOL) sfo_new sce_sys/param.sfo
+	cd $(DIST) && $(PKGTOOL) sfo_setentry sce_sys/param.sfo APP_TYPE     --type Integer --maxsize 4   --value 1
+	cd $(DIST) && $(PKGTOOL) sfo_setentry sce_sys/param.sfo APP_VER      --type Utf8    --maxsize 8   --value '$(VERSION)'
+	cd $(DIST) && $(PKGTOOL) sfo_setentry sce_sys/param.sfo ATTRIBUTE    --type Integer --maxsize 4   --value 0
+	cd $(DIST) && $(PKGTOOL) sfo_setentry sce_sys/param.sfo CATEGORY     --type Utf8    --maxsize 4   --value 'gd'
+	cd $(DIST) && $(PKGTOOL) sfo_setentry sce_sys/param.sfo CONTENT_ID   --type Utf8    --maxsize 48  --value '$(CONTENT_ID)'
+	cd $(DIST) && $(PKGTOOL) sfo_setentry sce_sys/param.sfo DOWNLOAD_DATA_SIZE --type Integer --maxsize 4 --value 0
+	cd $(DIST) && $(PKGTOOL) sfo_setentry sce_sys/param.sfo SYSTEM_VER   --type Integer --maxsize 4   --value 0
+	cd $(DIST) && $(PKGTOOL) sfo_setentry sce_sys/param.sfo TITLE        --type Utf8    --maxsize 128 --value '$(TITLE)'
+	cd $(DIST) && $(PKGTOOL) sfo_setentry sce_sys/param.sfo TITLE_ID     --type Utf8    --maxsize 12  --value '$(TITLE_ID)'
+	cd $(DIST) && $(PKGTOOL) sfo_setentry sce_sys/param.sfo VERSION      --type Utf8    --maxsize 8   --value '$(VERSION)'
+
+# icon
+$(DIST)/sce_sys/icon0.png: $(ICON) | $(DIST)/sce_sys
+	cp $(ICON) $@
+
+# optional about/right.sprx copied from the toolchain samples
+$(DIST)/sce_sys/about/right.sprx: $(RIGHT_SRC) | $(DIST)/sce_sys/about
+	cp $(RIGHT_SRC) $@
+
+# optional runtime modules (libc.prx, libSceFios2.prx) from the toolchain samples
+$(DIST)/sce_module/%.prx: $(MODULE_DIR)/%.prx | $(DIST)/sce_module
+	cp $< $@
+
+# gp4 project
+$(DIST)/pkg.gp4: $(DIST)/eboot.bin $(DIST)/sce_sys/param.sfo $(DIST)/sce_sys/icon0.png \
+                 $(if $(strip $(RIGHT_SRC)),$(DIST)/sce_sys/about/right.sprx) \
+                 $(addprefix $(DIST)/,$(PKG_MODULES))
+	cd $(DIST) && $(TOOLBIN)/create-gp4$(EXE) -out pkg.gp4 --content-id=$(CONTENT_ID) --files "$(PKG_FILES)"
+
+# final installable package
+# PkgTool.Core names its output <CONTENT_ID>.pkg; rename it to PS4LLM.pkg.
+$(DIST)/PS4LLM.pkg: $(DIST)/pkg.gp4
+	cd $(DIST) && $(PKGTOOL) pkg_build pkg.gp4 .
+	mv -f "$(DIST)/$(CONTENT_ID).pkg" "$@"
+	@echo ""
+	@echo "  PKG ready: $@"
+	@echo ""
+
+clean:
+	rm -rf $(BUILD) $(INTDIR)

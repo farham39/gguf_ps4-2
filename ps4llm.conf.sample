@@ -1,0 +1,16 @@
+# PS4 LLM Studio - configuration
+# Put a copy at /data/ps4llm.conf (or /app0/ps4llm.conf, or ./ps4llm.conf on PC)
+#
+# port       HTTP port (default 1234)
+# threads    CPU threads used for inference (PS4 has 8 cores; 6 is a good default)
+# ctx        context size in tokens (2048 is safe; 4096 uses more RAM)
+# engine     auto = GPU if supported, else CPU | cpu = always llama.cpp CPU | gpu = require GPU
+# model      name of the gguf to preload at startup (optional, e.g. qwen2.5-0.5b.gguf)
+# models_dir directory that is scanned for .gguf files (default /data/models on PS4)
+
+port=1234
+threads=6
+ctx=2048
+engine=auto
+# model=qwen2.5-0.5b-instruct-q4_k_m.gguf
+# models_dir=/data/models
