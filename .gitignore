@@ -1,0 +1,14 @@
+build*/
+third_party/
+models/
+ps4llm.conf
+src/web_assets.c
+pkg/sce_sys/icon0.png
+*.pkg
+*.o
+*.oelf
+*.elf
+__pycache__/
+*.pyc
+.zig-cache/
+zig-out/
